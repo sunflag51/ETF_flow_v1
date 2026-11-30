@@ -16,8 +16,8 @@ import yfinance as yf
 
 FUNDS = dict(SPY='S&P500', XLK='情報技術', XLC='通信サービス', XLY='一般消費財', XLP='生活必需品', XLV='ヘルスケア', XLU='公益事業', XLF='金融', XLI='資本財', XLB='素材', XLE='エネルギー', XLRE='不動産')
 BASE='https://www.ssga.com/us/en/intermediary/etfs/library-content/products/fund-data/etfs/us/navhistory-daily-us-{}.xlsx'
-st.set_page_config(page_title='ETF資金動向 v1.2.0',layout='wide')
-st.title('ETF資金流入・流出 v1.2.0')
+st.set_page_config(page_title='ETF資金動向 v1.3.0',layout='wide')
+st.title('ETF資金流入・流出 v1.3.0')
 st.caption('発行済口数とNAVによる純設定・解約額の推計。売買代金とは別物です。')
 
 def parse(data):
@@ -113,7 +113,12 @@ for t,(a,e) in results.items():
     if a is None: st.warning(f'{t} 公式履歴取得不可')
 with st.expander('公式データ取得診断（URL・エラー詳細）'):
     for t,(a,e) in results.items(): st.text(t+' '+(e or '手動ファイル取得成功'))
-end=st.date_input('分析基準日（米国取引日）',value=calendar[-1].date(),min_value=calendar[0].date(),max_value=calendar[-1].date())
+common=calendar
+for k in FUNDS:
+    if k in flows: common=common.intersection(flows[k].index[flows[k].flow.notna()])
+latest=common[-1] if len(common) else calendar[-1]
+st.caption(f'株価最新確定日: {calendar[-1].date()} / 取得済みETF共通有効日: {latest.date()}（取得失敗ETFは除く）')
+end=st.date_input('分析基準日（米国取引日）',value=latest.date(),min_value=calendar[0].date(),max_value=calendar[-1].date())
 cal=calendar[calendar<=pd.Timestamp(end)]
 if not len(cal): st.stop()
 end=cal[-1]; st.write(f'比較基準日：{end.date()}（全ETF共通）')
@@ -165,12 +170,21 @@ def series(t):
     a['日別']=a.flow*scale
     for n in [1,5,10,20,60]: a[f'{n}日']=a['日別'].rolling(n,min_periods=n).sum()
     a['加速']=a['5日']-a['5日'].shift(5)
+    a['流入']=a['日別'].clip(lower=0)
+    a['流出']=(-a['日別']).clip(lower=0)
+    for n in [5,10,20,60]:
+        for c in ['流入','流出']:
+            a[f'{c}{n}日']=a[c].rolling(n,min_periods=n).sum()
+    for c in ['流入','流出']:
+        a[c+'加速']=a[c+'5日']-a[c+'5日'].shift(5)
     p=prices[t].reindex(calendar)
     a['株価']=p['Close'] if 'Close' in p else np.nan
     a['RS']=a['株価']/spy.Close.reindex(calendar)
     return a
 allseries={k:series(k) for k in FUNDS}
 a=allseries[t]; x=a.reindex(idx).copy(); x['累積']=x['日別'].cumsum(skipna=False)
+for c in ['流入','流出']:
+    x['累積'+c]=x[c].cumsum(skipna=False)
 for c in ['株価','RS']:
     first=x[c].iloc[0]
     x[c+'指数']=x[c]/first*100 if pd.notna(first) and first>0 else np.nan
@@ -198,6 +212,58 @@ fig.update_layout(template='plotly_white',height=1050,hovermode='x unified',marg
 fig.update_xaxes(tickformat='%m/%d',showticklabels=True)
 st.plotly_chart(fig,use_container_width=True)
 st.caption('4段の横軸は同じ日付。赤は純流入、緑は純流出。株価は未調整終値、RSは株価÷SPY終値。先行・遅行は目視確認用で、因果関係を示しません。')
+
+st.subheader('流入と流出を分けて確認')
+st.caption('日別純設定・解約推計の正負を別々に集計。流出は正の絶対額で表示。同一日の総設定額・総解約額は取得していません。')
+def split_stats(z):
+    good=len(z)>0 and z['日別'].notna().all()
+    i=z['流入'].sum() if good else np.nan
+    o=z['流出'].sum() if good else np.nan
+    return {'流入合計':i,'流出合計':o,'差引':i-o,'流入/流出':i/o if good and o>0 else np.nan,'流入日数':int((z['日別']>0).sum()),'流出日数':int((z['日別']<0).sum()),'横ばい日数':int((z['日別']==0).sum()),'有効日数':int(z['日別'].notna().sum()),'対象日数':len(z)}
+s=split_stats(x)
+c1,c2,c3=st.columns(3)
+c1.metric('流入合計',fmt(s['流入合計']))
+c2.metric('流出合計（絶対額）',fmt(s['流出合計']))
+c3.metric('差引純流入',fmt(s['差引']))
+st.write(f"流入日数 {s['流入日数']} / 流出日数 {s['流出日数']} / 有効日数 {s['有効日数']} / 対象 {s['対象日数']}（営業日）")
+fig2=make_subplots(rows=4,cols=1,shared_xaxes=True,vertical_spacing=.07,subplot_titles=('累積流入・累積流出・差引','直近5日間の流入と流出','流入・流出の加速（前5日との差）','株価とRS（開始日100）'))
+for row, items in [(1,[('累積流入','#dc2626'),('累積流出','#16834b'),('累積','#2563eb')]),(2,[('流入5日','#dc2626'),('流出5日','#16834b')]),(3,[('流入加速','#dc2626'),('流出加速','#16834b')]),(4,[('株価指数','#111827'),('RS指数','#d97706')])]:
+    for c,color in items: fig2.add_scatter(x=x.index,y=x[c],name=c,line=dict(color=color),connectgaps=False,row=row,col=1)
+    fig2.update_yaxes(title_text=unit if row<4 else '指数',row=row,col=1,zeroline=True)
+fig2.update_layout(template='plotly_white',height=1000,hovermode='x unified',margin=dict(l=20,r=20,t=70,b=90),legend=dict(orientation='h',y=-.08))
+fig2.update_xaxes(tickformat='%m/%d',showticklabels=True)
+st.plotly_chart(fig2,use_container_width=True)
+st.caption('流出加速がプラスなら流出増加、マイナスなら流出減少。累積流出線は絶対額なので減少しません。')
+rows=[]
+for k,v in allseries.items():
+    for n in [5,10,20,60]:
+        z=v.loc[:end].tail(n)
+        d=split_stats(z)
+        if len(z)!=n:
+            for c in ['流入合計','流出合計','差引','流入/流出']: d[c]=np.nan
+        rows.append({'ETF':k,'期間':n,**d,'流入加速':v.loc[end,'流入加速'],'流出加速':v.loc[end,'流出加速']})
+split_table=pd.DataFrame(rows)
+st.subheader('全ETFの流入・流出比較')
+n=st.selectbox('分離集計期間',[5,10,20,60],index=2)
+view=split_table[split_table['期間']==n].copy()
+st.dataframe(view.round(2),hide_index=True,use_container_width=True)
+f=go.Figure()
+for c,color in [('流入合計','#dc2626'),('流出合計','#16834b')]: f.add_bar(x=view.ETF,y=view[c],name=c,marker_color=color)
+f.update_layout(template='plotly_white',barmode='group',yaxis_title=unit,height=430)
+st.plotly_chart(f,use_container_width=True)
+period_rows=[]
+for k,v in allseries.items():
+    z=v.reindex(idx)
+    for freq,label in [('W-FRI','週'),('M','月')]:
+        for key,g in z.groupby(z.index.to_period(freq)):
+            d=split_stats(g)
+            period_rows.append({'ETF':k,'区分':label,'開始':str(g.index[0].date()),'終了':str(g.index[-1].date()),**d,'日平均流入':d['流入合計']/len(g),'日平均流出':d['流出合計']/len(g)})
+period_table=pd.DataFrame(period_rows)
+st.subheader('週別・月別の流入と流出')
+st.dataframe(period_table[period_table.ETF==t].round(2),hide_index=True,use_container_width=True)
+st.caption('選択期間で切り取った週・月。欠損がある期間の金額は表示しません。比率は流出ゼロの場合も表示しません。')
+st.download_button('流入・流出分離CSV',split_table.to_csv(index=False).encode('utf-8-sig'),'split_flow.csv')
+
 st.subheader('11セクターの累積資金動向')
 fig=go.Figure()
 for k in FUNDS:
@@ -217,7 +283,8 @@ st.dataframe(monthly.round(2),use_container_width=True)
 st.caption('開始日・基準日で月を切り取るため、月途中は部分集計です。')
 st.download_button('日別資金・株価CSV',x.to_csv().encode('utf-8-sig'),f'{t}_flow.csv')
 st.download_button('ランキングCSV',table.to_csv(index=False).encode('utf-8-sig'),'flow_ranking.csv')
-report=(f'ETF資金動向 v1.2.0 基準日 {end.date()} グラフ期間 {start}〜{end.date()} 為替 {fx:.2f} 円 単位 {unit}\n'+table.round(2).to_string(index=False)+'\n【概算売買代金】\n'+trade.round(2).to_string(index=False)+'\n【短中期資金動向】\n'+multi.round(2).to_string(index=False)+'\n【月別】\n'+monthly.round(2).to_string()+'\n【選択ETF '+t+' 日別資金・株価】\n'+x[['日別','累積','5日','20日','加速','株価','RS指数']].round(3).to_string()+'\n【全ETF日別純流入】\n'+pd.DataFrame({k:v.reindex(idx)['日別'] for k,v in allseries.items()}).round(2).to_string()+'\n【公式取得診断】\n'+'\n'.join(k+': '+e for k,(v,e) in results.items()))
+report=(f'ETF資金動向 v1.3.0 基準日 {end.date()} グラフ期間 {start}〜{end.date()} 為替 {fx:.2f} 円 単位 {unit}\n'+table.round(2).to_string(index=False)+'\n【概算売買代金】\n'+trade.round(2).to_string(index=False)+'\n【短中期資金動向】\n'+multi.round(2).to_string(index=False)+'\n【月別】\n'+monthly.round(2).to_string()+'\n【選択ETF '+t+' 日別資金・株価】\n'+x[['日別','累積','5日','20日','加速','株価','RS指数']].round(3).to_string()+'\n【全ETF日別純流入】\n'+pd.DataFrame({k:v.reindex(idx)['日別'] for k,v in allseries.items()}).round(2).to_string()+'\n【公式取得診断】\n'+'\n'.join(k+': '+e for k,(v,e) in results.items()))
+report += '\n【流入・流出分離：全ETF】\n'+split_table.round(2).to_string(index=False)+'\n【週別・月別分離】\n'+period_table.round(2).to_string(index=False)+'\n【選択ETF 日別分離】\n'+x[['流入','流出','累積流入','累積流出','流入5日','流出5日','流入加速','流出加速']].round(2).to_string()+'\n注：日別純額の正負別集計。同日内の総設定・総解約ではない。流出は絶対額。'
 st.subheader('ChatGPT相談用レポート')
 # JSON escape script delimiters, then use a user-initiated clipboard action.
 payload=json.dumps(report,ensure_ascii=True).replace('<','\\u003c')
